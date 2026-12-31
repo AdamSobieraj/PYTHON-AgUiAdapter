@@ -34,9 +34,11 @@ LABEL org.opencontainers.image.description="Standalone AG-UI to A2A adapter"
 COPY root-ca.pem /usr/local/share/ca-certificates/localca.crt
 RUN update-ca-certificates
 
-# Non-root user with fixed UID/GID 1000.
+# Non-root user with fixed UID/GID 1000. -m creates the home directory
+# (useradd without -m only records it in /etc/passwd, so the chown below would
+# fail with "cannot access '/home/app'").
 RUN groupadd -g 1000 app && \
-    useradd -u 1000 -g 1000 -s /bin/sh -d /home/app app && \
+    useradd -m -u 1000 -g 1000 -s /bin/sh -d /home/app app && \
     chown app:app /home/app
 
 # Non-editable install already placed the code in site-packages (tests excluded).

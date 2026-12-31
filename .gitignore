@@ -1,0 +1,25 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+*.egg-info/
+# env / secrets (ignore any .env*, but keep the committed template)
+.env*
+!.env.example
+# local helper holding an auth token — must never be committed
+claude-lm.sh
+# IDE
+.idea/
+.vscode/
+# caches / test artifacts
+.ruff_cache/
+.pytest_cache/
+.mypy_cache/
+.coverage
+.coverage.*
+# build / packaging / scan + coverage-report output
+dist/
+htmlcov/
+*.sarif
+sonar-project.properties

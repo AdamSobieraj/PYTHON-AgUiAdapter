@@ -1,0 +1,207 @@
+name: CI
+
+# Production gate for PYTHON-AgUiAdapter:
+#   test       - lockfile check + frozen install + unit tests
+#   security   - gitleaks (full git history), pip-audit (locked deps),
+#                Trivy filesystem scan (repo + uv.lock)
+#   docker     - Dockerfile build + Trivy image scan (HIGH/CRITICAL = fail)
+#   sonarqube  - CONDITIONAL: runs only when the repo has a SONAR_HOST_URL
+#                variable and a SONAR_TOKEN secret (Settings > Secrets and
+#                variables > Actions). Quality gate is enforced server-side.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  security-events: write  # SARIF upload (trivy)
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: uv sync + tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: astral-sh/setup-uv@v7
+        with:
+          python-version: "3.12"
+          enable-cache: true
+
+      # The lockfile must be in sync with pyproject (Docker builds from uv.lock).
+      - name: Verify lockfile is in sync
+        run: uv lock --check
+
+      - name: Install dependencies (frozen)
+        run: uv sync --frozen --extra dev
+
+      # Quality gate (CLAUDE.md): format → lint → type-check → test → coverage → smoke.
+      - name: Ruff format check
+        run: uv run ruff format --check .
+
+      - name: Ruff lint
+        run: uv run ruff check .
+
+      - name: Mypy (strict)
+        run: uv run mypy .
+
+      - name: Run tests
+        run: uv run pytest -q
+
+      - name: Enforce 90% coverage (domain/schemas/observability/config)
+        run: >
+          uv run coverage report --fail-under=90
+          --include="src/ag_ui_adapter/domain/*,src/ag_ui_adapter/schemas/*,src/ag_ui_adapter/observability/*,src/ag_ui_adapter/config.py"
+
+      - name: Build smoke (import the app factory)
+        run: uv run python -c "from ag_ui_adapter.bootstrap import create_app; create_app(); print('app factory OK')"
+
+  security:
+    name: gitleaks + pip-audit + trivy
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0  # gitleaks scans the full git history
+
+      - name: Install gitleaks
+        run: |
+          curl -fsSL https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz -o /tmp/gitleaks.tar.gz
+          # Verify the download against the checksum published on the release
+          # page — a corrupted or tampered binary must never run.
+          echo '551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb  /tmp/gitleaks.tar.gz' | sha256sum --check -
+          tar -xzf /tmp/gitleaks.tar.gz -C /tmp gitleaks
+          sudo install /tmp/gitleaks /usr/local/bin/gitleaks
+
+      - name: Scan commit history for secrets (gitleaks)
+        # --redact masks detected values so they are not echoed into logs.
+        run: gitleaks detect --source . --redact --no-banner --verbose --exit-code 1
+
+      - uses: astral-sh/setup-uv@v7
+        with:
+          python-version: "3.12"
+          enable-cache: true
+
+      # pip-audit is installed ephemerally (--with), so it audits the exact
+      # locked dependencies without adding a permanent dependency.
+      - name: Dependency audit (pip-audit)
+        run: uv run --with pip-audit pip-audit
+
+      - name: Trivy filesystem scan (repository + lockfile)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: fs
+          scan-ref: .
+          severity: HIGH,CRITICAL
+          exit-code: '1'
+          ignore-unfixed: true
+          format: sarif
+          output: trivy-filesystem.sarif
+
+      - name: Publish filesystem scan report
+        if: always()
+        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        with:
+          sarif_file: trivy-filesystem.sarif
+          category: trivy-filesystem
+
+      # Semgrep static analysis of src/ — findings surface in Code Scanning for
+      # PR review (CLAUDE.md: "triaged in PR review, not silently ignored"), so
+      # this is non-blocking rather than a hard gate.
+      - name: Semgrep static analysis (src/)
+        run: |
+          uv run --with semgrep semgrep scan \
+            --config p/python \
+            --sarif --output semgrep.sarif \
+            src/
+
+      - name: Publish Semgrep report
+        if: always()
+        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        with:
+          sarif_file: semgrep.sarif
+          category: semgrep
+
+  docker:
+    name: Docker build + trivy image scan
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Build image (no push — CI only validates the build)
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: false
+          load: true
+          tags: python-aguiadapter:ci
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Trivy image scan
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: image
+          image-ref: python-aguiadapter:ci
+          severity: HIGH,CRITICAL
+          exit-code: '1'
+          ignore-unfixed: true
+          format: sarif
+          output: trivy-image.sarif
+
+      - name: Publish image scan report
+        if: always()
+        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        with:
+          sarif_file: trivy-image.sarif
+          category: trivy-image
+
+  sonarqube:
+    name: SonarQube analysis
+    # Conditional: runs only when the repo has a SONAR_HOST_URL variable AND a
+    # SONAR_TOKEN secret (Settings > Secrets and variables > Actions).
+    # `secrets` is not usable inside an `if:` condition, so the job gates on the
+    # non-secret `vars.SONAR_HOST_URL`, and the token presence is probed in a
+    # step (where `secrets` is allowed via `env:`) that the scan then gates on.
+    if: vars.SONAR_HOST_URL != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+
+      # `secrets` is available in `env:` but not in `if:` — surface the token's
+      # presence as a step output (never its value) so the scan can gate on it.
+      - name: Probe SONAR_TOKEN presence
+        id: token
+        env:
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+        run: |
+          if [ -n "$SONAR_TOKEN" ]; then
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "present=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: SonarQube scan
+        if: steps.token.outputs.present == 'true'
+        uses: SonarSource/sonarqube-scan-action@v9
+        env:
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+          SONAR_HOST_URL: ${{ vars.SONAR_HOST_URL }}
+        with:
+          args: >
+            -Dsonar.projectKey=ag-ui-adapter
+            -Dsonar.projectName=PYTHON-AgUiAdapter
+            -Dsonar.sources=src

@@ -1,0 +1,92 @@
+[project]
+name = "PYTHON-AgUiAdapter"
+version = "0.1.0"
+description = "Standalone AG-UI to A2A adapter: FastAPI bridge that translates AG-UI runs into A2A requests against an A2A agent (HTTP/gRPC)"
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.12"
+dependencies = [
+    "a2a-sdk>=1.0.0a0",
+    "fastapi>=0.110.0",
+    "click>=8.0.0",
+    "uvicorn>=0.40.0",
+    "pydantic>=2.0.0",
+    # template: validated env via pydantic-BaseSettings in config.py
+    "pydantic-settings>=2.0.0",
+    # template: structured logging (Logger port implementation)
+    "structlog>=24.1.0",
+    "protobuf>=4.25.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0.0",
+    "pytest-asyncio>=0.24.0",
+    "pytest-cov>=5.0.0",
+    "ruff>=0.6.0",
+    "mypy>=1.10.0",
+    # test-only: httpx.ASGITransport drives the FastAPI app in integration tests;
+    # production outbound HTTP is done by a2a-sdk (which itself depends on httpx).
+    "httpx>=0.28.1",
+]
+
+# --- Packaging -----------------------------------------------------------------
+# Tests must not ship in the wheel/image (template: "no test code in the image").
+
+[tool.hatch.build]
+exclude = ["**/tests", "**/tests/**"]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/ag_ui_adapter"]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+# --- Quality gate (CLAUDE.md): ruff format+lint, mypy --strict, pytest, cov ---
+
+[tool.ruff]
+line-length = 88
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "UP", "B", "SIM", "C4", "PIE", "RUF"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["ag_ui_adapter"]
+
+[tool.ruff.format]
+quote-style = "single"
+
+[tool.mypy]
+strict = true
+python_version = "3.12"
+mypy_path = "src"
+packages = ["ag_ui_adapter"]
+plugins = ["pydantic.mypy"]
+enable_error_code = ["ignore-without-code", "redundant-expr", "unused-awaitable"]
+
+[[tool.mypy.overrides]]
+# Test doubles and fixtures are deliberately loose; production code stays strict.
+module = "ag_ui_adapter.tests.*"
+disallow_untyped_defs = false
+disallow_untyped_decorators = false
+
+[[tool.mypy.overrides]]
+# google.protobuf ships no full type stubs; a2a-sdk's protobuf types are used
+# here, so silence missing-imports for the namespace rather than add ignores.
+module = "google.protobuf.*"
+ignore_missing_imports = true
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["src/ag_ui_adapter/tests"]
+addopts = "--cov=src/ag_ui_adapter --cov-branch --cov-report=term-missing"
+markers = [
+    "live: calls a live A2A agent (skipped unless A2A_AGENT_URL is set; never in CI)",
+]
+
+[tool.coverage.run]
+branch = true
+source = ["src/ag_ui_adapter"]
